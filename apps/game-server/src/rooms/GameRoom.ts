@@ -84,6 +84,15 @@ import {
 
 interface CreateOptions extends CreateRoomOptions {}
 
+/**
+ * ServerErrors are deliberate refusals already sent to the client. A dropped player's reconnection
+ * window rejects with `false` when it expires and with "disposing" when the room closes.
+ */
+function isExpectedRoomRefusal(methodName: RoomMethodName, cause: unknown) {
+  if (cause instanceof ServerError) return true;
+  return methodName === "onDrop" && (!(cause instanceof Error) || cause.message === "disposing");
+}
+
 function isPlainCreateOptions(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
@@ -363,8 +372,7 @@ export class GameRoom extends Room<{ state: GameState }> {
    */
   onUncaughtException(error: RoomException, methodName: RoomMethodName) {
     const cause = error.cause ?? error;
-    // ServerErrors are deliberate refusals already sent to the client, such as an expired reconnection.
-    if (methodName === "onCreate" || methodName === "onAuth" || methodName === "onJoin" || cause instanceof ServerError) return;
+    if (methodName === "onCreate" || methodName === "onAuth" || methodName === "onJoin" || isExpectedRoomRefusal(methodName, cause)) return;
     this.reportRoomError(cause, methodName);
     if (methodName === "setTimeout" || methodName === "setInterval") this.stopBrokenGame();
   }

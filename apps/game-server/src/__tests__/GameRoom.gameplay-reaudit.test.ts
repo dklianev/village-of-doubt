@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Client } from "@colyseus/core";
+import type { Client, RoomException } from "@colyseus/core";
 import { ROLE_DEFINITIONS, type ClientCommand, type GamePhase, type NightActionCommand, type RoleCode } from "@werewolf/shared";
 import type { SubmittedNightAction } from "../game-logic/night-resolver.js";
 import type { GamePersistence } from "../persistence/game-persistence.js";
@@ -463,5 +463,20 @@ describe("First-night kill", () => {
   it("keeps the host's explicit choice whatever the turnout", async () => {
     const internals = await startWith(6, { firstNightKill: true });
     expect(internals.config.firstNightKill).toBe(true);
+  });
+});
+
+describe("Room error reporting", () => {
+  it("reports a real drop failure but not a reconnection window that expired or closed", async () => {
+    const { room } = await fixture({ werewolf: 1, ordinary_villager: 5 });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const dropFailure = (cause: unknown) => room.onUncaughtException(new Error("drop", { cause }) as RoomException, "onDrop");
+
+    dropFailure(false);
+    dropFailure(new Error("disposing"));
+    expect(logged).not.toHaveBeenCalled();
+
+    dropFailure(new TypeError("synthetic drop failure"));
+    expect(logged).toHaveBeenCalledWith("[game-room]", expect.objectContaining({ message: expect.stringContaining("error=TypeError") }));
   });
 });
