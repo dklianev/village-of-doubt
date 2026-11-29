@@ -109,8 +109,14 @@ describe("post-game links", () => {
     { mode: "mafia_sport", playerCount: 10, rolePreset: "sport" },
   ] satisfies CreateRoomOptions[])("keeps preset settings through the next %j game", (options) => {
     const original = createGameConfigFromOptions(options);
-    const { timers, ...configuration } = original;
-    const url = new URL(repeatGameHref({ ...snapshot, nextRoomOptions: { ...configuration, customTimers: timers } }), "https://senkite.test");
+    // The server repeats firstNightKill only when the host chose it; otherwise the next table recomputes it.
+    const { timers, firstNightKill: _firstNightKill, requestedFirstNightKill, ...configuration } = original;
+    const nextRoomOptions = {
+      ...configuration,
+      ...(requestedFirstNightKill === undefined ? {} : { firstNightKill: requestedFirstNightKill }),
+      customTimers: timers,
+    };
+    const url = new URL(repeatGameHref({ ...snapshot, nextRoomOptions }), "https://senkite.test");
     expect(url.searchParams.has("roles")).toBe(false);
     const form = initialState({ urlParams: url.searchParams });
     expect(form.rolePreset).toBe(original.rolePreset);

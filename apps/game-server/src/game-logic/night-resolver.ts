@@ -17,13 +17,25 @@ interface DeathIntent {
   causeBg: string;
   sourceTeam?: TeamCode;
   sourceRole?: RoleCode;
+  /** The cause names the victim's own role, so it stays private while roles are hidden on death. */
+  revealsVictimRole?: true;
+}
+
+/** Public cause for a night death whose real cause would reveal a hidden role. */
+export const HIDDEN_NIGHT_DEATH_CAUSE_BG = "Загина през нощта.";
+
+export interface ResolvedDeath {
+  userId: string;
+  causeBg: string;
+  /** Present when causeBg reveals the victim's role; shown in its place while roles are hidden on death. */
+  roleHiddenCauseBg?: string;
 }
 
 type DeathIntentsByTarget = Map<string, DeathIntent[]>;
 
 export interface NightResolution {
-  deaths: Array<{ userId: string; causeBg: string }>;
-  delayedDeaths: Array<{ userId: string; causeBg: string }>;
+  deaths: ResolvedDeath[];
+  delayedDeaths: ResolvedDeath[];
   deathSources: Array<{ userId: string; sourceTeam?: TeamCode; sourceRole?: RoleCode }>;
   delayedDeathSources: Array<{ userId: string; sourceTeam?: TeamCode; sourceRole?: RoleCode }>;
   checks: Array<{
@@ -36,7 +48,14 @@ export interface NightResolution {
     coveredByLawyer?: boolean;
     messageBg?: string;
   }>;
-  preventedDeaths: Array<{ userId: string; reasonBg: string; public?: boolean; actorUserId?: string }>;
+  preventedDeaths: Array<{
+    userId: string;
+    reasonBg: string;
+    public?: boolean;
+    actorUserId?: string;
+    /** The actor died taking the hit, so naming the role would identify them while roles are hidden on death. */
+    revealsActorRole?: true;
+  }>;
   protectedByPriest: string[];
   privateMessages: Array<{ targetUserId: string; messageBg: string }>;
 }
@@ -249,10 +268,12 @@ export function resolveNight(
         addDeathIntent(deaths, submission.actorUserId, {
           causeBg: "Падна, след като посети чудовище.",
           sourceRole: actor.role,
+          revealsVictimRole: true,
         });
         addDeathIntent(deaths, action.targetUserId, {
           causeBg: "Падна след разкритието на Уличната котка.",
           sourceRole: actor.role,
+          revealsVictimRole: true,
         });
         privateMessages.push({
           targetUserId: submission.actorUserId,
@@ -462,11 +483,12 @@ function applyBodyguardProtection(
       continue;
     }
     deaths.delete(targetUserId);
-    preventedDeaths.push({ userId: targetUserId, reasonBg, actorUserId: bodyguardUserId });
+    preventedDeaths.push({ userId: targetUserId, reasonBg, actorUserId: bodyguardUserId, revealsActorRole: true });
     if (!deaths.has(bodyguardUserId)) {
       addDeathIntent(deaths, bodyguardUserId, {
         causeBg: "Загина, докато пазеше друг играч.",
         sourceRole: "bodyguard",
+        revealsVictimRole: true,
       });
     }
   }
@@ -556,11 +578,18 @@ function removeDeathIntents(
   return true;
 }
 
-function resolveDeathIntents(deaths: DeathIntentsByTarget) {
+function resolveDeathIntents(deaths: DeathIntentsByTarget): ResolvedDeath[] {
   return [...deaths.entries()].flatMap(([userId, intents]) => {
-    const causes = [...new Set(intents.map((death) => death.causeBg))].sort();
-    return causes.length > 0 ? [{ userId, causeBg: causes.join(" ") }] : [];
+    if (intents.length === 0) return [];
+    const causeBg = joinCauses(intents);
+    if (!intents.some((death) => death.revealsVictimRole)) return [{ userId, causeBg }];
+    const roleHiddenCauseBg = joinCauses(intents.filter((death) => !death.revealsVictimRole)) || HIDDEN_NIGHT_DEATH_CAUSE_BG;
+    return [{ userId, causeBg, roleHiddenCauseBg }];
   });
+}
+
+function joinCauses(intents: DeathIntent[]) {
+  return [...new Set(intents.map((death) => death.causeBg))].sort().join(" ");
 }
 
 function resolveDeathSources(deaths: DeathIntentsByTarget): NightResolution["deathSources"] {

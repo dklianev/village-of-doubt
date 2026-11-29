@@ -71,6 +71,8 @@ export interface GameConfig {
   advancedMode: boolean;
   liveMode: boolean;
   firstNightKill: boolean;
+  /** The host's explicit choice; when absent, firstNightKill follows the player count at start. */
+  requestedFirstNightKill?: boolean;
   loversEnabled: boolean;
   werewolfVariant: WerewolfVariant;
   mayorMode: MayorMode;
@@ -845,6 +847,7 @@ export function createGameConfigFromOptions(rawOptions: GameConfigOptions = {}):
     liveMode: tempoProfile === "live",
     loversEnabled,
     requestedRevealRolesOnDeath,
+    ...(options.firstNightKill === undefined ? {} : { requestedFirstNightKill: options.firstNightKill }),
     // A missing death reveal must not identify the Jester by elimination.
     revealRolesOnDeath: (roles.jester ?? 0) > 0 ? false : requestedRevealRolesOnDeath,
     allowSkipVote: mode === "mafia_sport" ? false : options.allowSkipVote ?? config.allowSkipVote,

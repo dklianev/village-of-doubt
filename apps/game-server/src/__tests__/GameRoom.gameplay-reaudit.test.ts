@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Client } from "@colyseus/core";
+import type { Client, RoomException } from "@colyseus/core";
 import { ROLE_DEFINITIONS, type ClientCommand, type GamePhase, type NightActionCommand, type RoleCode } from "@werewolf/shared";
 import type { SubmittedNightAction } from "../game-logic/night-resolver.js";
 import type { GamePersistence } from "../persistence/game-persistence.js";
@@ -21,14 +21,18 @@ interface Internals {
 const rooms: GameRoom[] = [];
 const identity = (userId: string) => ({ userId, displayName: `Synthetic ${userId}`, avatarId: "portrait-m03" as const });
 const fakeClient = (sessionId: string) => ({ sessionId, send: vi.fn(), leave: vi.fn() }) as unknown as Client;
+const nightFloorRatio = GameRoom.nightEarlyEndFloorRatio;
 
 beforeEach(() => {
+  // Most cases check what a night resolves to; the night length cases restore the floor.
+  GameRoom.nightEarlyEndFloorRatio = 0;
   vi.stubEnv("DATABASE_URL", "");
   vi.stubEnv("REDIS_URL", "");
   vi.stubEnv("SENTRY_DSN", "");
   PlayerPresenceManager.resetForTests();
 });
 afterEach(async () => {
+  GameRoom.nightEarlyEndFloorRatio = nightFloorRatio;
   for (const room of rooms.splice(0)) {
     await room.onDispose();
     room.clock.clear();
@@ -382,5 +386,97 @@ describe("Immediate victory cancels pending Vampire bites", () => {
     expect(JSON.stringify(final)).not.toContain("pendingVampireBites");
     expect(JSON.stringify(final)).not.toContain("vampire_bite_delayed");
     expect(persistence.recordGameCompletion).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Night fairness", () => {
+  it("does not end the night early before half of its timer, so its length hides who is still acting", async () => {
+    GameRoom.nightEarlyEndFloorRatio = 0.5;
+    const f = await fixture({ werewolf: 2, seer: 1, ordinary_villager: 10 }, {
+      customTimers: { autoAdvanceWhenReady: true, factionNightActionSeconds: 60 },
+    });
+    f.advanceTo("first_night");
+    for (const wolf of f.roleIds("werewolf")) f.submit(wolf, { kind: "skip" });
+    f.submit(f.id("seer"), { kind: "skip" });
+    const elapse = (ms: number) => { for (const delayed of f.room.clock.delayed.filter((timer) => timer.active)) delayed.tick(ms); };
+
+    elapse(29_000);
+    expect(f.room.state.phase).toBe("first_night");
+    elapse(1_500);
+    expect(f.room.state.phase).toBe("day_announcement");
+  });
+
+  it("keeps the Bodyguard's role out of the public death message while roles stay hidden", async () => {
+    const f = await fixture({ mafioso: 2, bodyguard: 1, civilian: 9 }, { mode: "mafia_free" });
+    f.advanceTo("night");
+    const [protectedCivilian] = f.roleIds("civilian");
+    f.submit(f.id("bodyguard"), { kind: "healer_protect", targetUserId: protectedCivilian! });
+    for (const mafioso of f.roleIds("mafioso")) f.submit(mafioso, { kind: "faction_kill", targetUserId: protectedCivilian! });
+    f.internals.advancePhase();
+
+    expect(f.player(f.id("bodyguard")).alive).toBe(false);
+    const deathMessages = f.room.state.publicEvents.filter((event) => event.type === "death").map((event) => event.messageBg);
+    expect(deathMessages).toEqual([expect.stringContaining("загина през нощта.")]);
+    expect(deathMessages.join(" ")).not.toContain("пазеше");
+    expect(f.room.state.publicEvents.map((event) => event.messageBg).join(" ")).not.toContain("Бодигард");
+  });
+
+  it("keeps the night open when a changed victim reopens the Witch's choice during the wait", async () => {
+    GameRoom.nightEarlyEndFloorRatio = 0.5;
+    const f = await fixture({ werewolf: 2, witch: 1, ordinary_villager: 10 }, {
+      customTimers: { autoAdvanceWhenReady: true, factionNightActionSeconds: 60 },
+    });
+    f.advanceTo("first_night");
+    const wolves = f.roleIds("werewolf");
+    const [firstVictim, poisoned, secondVictim] = f.roleIds("ordinary_villager");
+    for (const wolf of wolves) f.submit(wolf, { kind: "faction_kill", targetUserId: firstVictim! });
+    f.submit(f.id("witch"), { kind: "witch_heal", targetUserId: firstVictim! });
+    f.submit(f.id("witch"), { kind: "witch_poison", targetUserId: poisoned! });
+    expect(f.room.state.phase).toBe("first_night");
+
+    for (const wolf of wolves) f.submit(wolf, { kind: "faction_kill", targetUserId: secondVictim! });
+    for (const delayed of f.room.clock.delayed.filter((timer) => timer.active && timer.time < 60_000)) delayed.tick(31_000);
+
+    expect(f.room.state.phase).toBe("first_night");
+  });
+});
+
+describe("First-night kill", () => {
+  async function startWith(seated: number, options: Partial<Parameters<GameRoom["onCreate"]>[0]>) {
+    const room = new GameRoom();
+    rooms.push(room);
+    room.roomId = generateRoomCode();
+    room.onCreate({ code: room.roomId, mode: "werewolves_classic", playerCount: 8, ...options });
+    const internals = room as unknown as Internals & { config: { firstNightKill: boolean } };
+    const clients = Array.from({ length: seated }, (_, i) => fakeClient(`seat${i}`));
+    for (const [i, client] of clients.entries()) await room.onJoin(client, { code: room.state.code }, identity(`seat${i}`));
+    internals.handleCommand(clients[0]!, { type: "startGame" });
+    expect(room.state.phase).toBe("role_reveal");
+    return internals;
+  }
+
+  it("follows the players who actually sat down when the host did not choose", async () => {
+    const internals = await startWith(6, {});
+    expect(internals.config.firstNightKill).toBe(false);
+  });
+
+  it("keeps the host's explicit choice whatever the turnout", async () => {
+    const internals = await startWith(6, { firstNightKill: true });
+    expect(internals.config.firstNightKill).toBe(true);
+  });
+});
+
+describe("Room error reporting", () => {
+  it("reports a real drop failure but not a reconnection window that expired or closed", async () => {
+    const { room } = await fixture({ werewolf: 1, ordinary_villager: 5 });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const dropFailure = (cause: unknown) => room.onUncaughtException(new Error("drop", { cause }) as RoomException, "onDrop");
+
+    dropFailure(false);
+    dropFailure(new Error("disposing"));
+    expect(logged).not.toHaveBeenCalled();
+
+    dropFailure(new TypeError("synthetic drop failure"));
+    expect(logged).toHaveBeenCalledWith("[game-room]", expect.objectContaining({ message: expect.stringContaining("error=TypeError") }));
   });
 });

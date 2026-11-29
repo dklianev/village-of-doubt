@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { boot, type ColyseusTestServer } from "@colyseus/testing";
 import { ROOM_GONE_ERROR_CODE, SESSION_ENDED_CLOSE_CODE } from "@werewolf/shared";
 import appConfig from "../app.config.js";
@@ -83,6 +83,37 @@ describe("room recovery protocol over real sockets", () => {
     }
 
     await expect(join({ ...player, code: "LYVE23" })).resolves.toBeDefined();
+  });
+
+  it("ends only the broken game when a room timer throws", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const broken = await join({ ...player, code: "BRKN23" });
+    const healthy = await join({ ...player, userId: "healthy-user", code: "HLTY23" });
+    const reasons: string[] = [];
+    broken.onMessage("safe_error", (message: { messageBg: string }) => reasons.push(message.messageBg));
+    const brokenLeft = new Promise<number>((resolve) => broken.onLeave(resolve));
+
+    colyseus.getRoomById(broken.roomId).clock.setTimeout(() => {
+      throw new Error("synthetic timer failure for Играч");
+    }, 0);
+
+    await brokenLeft;
+    expect(reasons).toEqual(["Играта спря заради грешка на сървъра. Създайте нова стая, за да продължите."]);
+    expect(healthy.connection.isOpen).toBe(true);
+    await expect(join({ ...player, userId: "later-user", code: "NEWW23" })).resolves.toBeDefined();
+    const reported = logged.mock.calls.find(([tag]) => tag === "[game-room]")?.[1] as Error | undefined;
+    expect(reported).toMatchObject({ name: "GameRoomCallbackError", message: expect.stringContaining("method=setTimeout") });
+    expect(reported?.message).not.toContain("Играч");
+  });
+
+  it("drops a client that floods the room with messages", async () => {
+    const flooder = await join({ ...player, code: "FLDD23" });
+    const serverRoom = colyseus.getRoomById(flooder.roomId);
+    expect(serverRoom.clients).toHaveLength(1);
+
+    for (let i = 0; i < 60; i += 1) flooder.send("typing", { channel: "public", active: true });
+
+    await vi.waitFor(() => expect(serverRoom.clients).toHaveLength(0));
   });
 
   it("tells connected players when the server shuts down", async () => {
