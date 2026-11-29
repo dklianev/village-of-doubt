@@ -1,4 +1,5 @@
-import { ErrorCode, Room, ServerError, type Client } from "@colyseus/core";
+import { ErrorCode, Room, ServerError, type Client, type RoomException, type RoomMethodName } from "@colyseus/core";
+import * as Sentry from "@sentry/node";
 import {
   assignRoles,
   assertRoleCompatibilityForMode,
@@ -16,6 +17,7 @@ import {
   phaseLabelBg,
   ROOM_CODE_REGEX,
   ROOM_GONE_ERROR_CODE,
+  safeMonitoringErrorMetadata,
   SESSION_ENDED_CLOSE_CODE,
   type ClientCommand,
   type GameConfig,
@@ -36,6 +38,7 @@ import {
   getRoleblockedActorIds,
   resolveNight,
   type NightResolution,
+  type ResolvedDeath,
   type SubmittedNightAction,
 } from "../game-logic/night-resolver.js";
 import {
@@ -208,6 +211,11 @@ export interface GameRoomPreview extends RoomInvitationEligibility {
 
 export class GameRoom extends Room<{ state: GameState }> {
   private static liveRooms = new Set<GameRoom>();
+  /**
+   * Ending the night the moment the last actor moves would tell the table which night roles are alive,
+   * so an early end waits until this share of the night timer has passed.
+   */
+  static nightEarlyEndFloorRatio = 0.5;
   private static recentEndings: Array<{
     code: string;
     winnerTeam: string;
@@ -316,7 +324,12 @@ export class GameRoom extends Room<{ state: GameState }> {
   }
 
   maxClients = 47;
+  // Far above any real player; a client past it is dropped instead of costing every room on the process.
+  maxMessagesPerSecond = 30;
   private config!: GameConfig;
+  private nightEarlyEndTimer: { clear: () => void } | undefined;
+  // Pauses and narrator extensions move phaseEndsAt, so the night floor is measured from here.
+  private nightStartedAt = 0;
   private playerPresence = new PlayerPresenceManager();
   private privatePlayers = new Map<string, PrivatePlayerState>();
   private pendingNightActions = new Map<string, SubmittedNightAction[]>();
@@ -342,6 +355,43 @@ export class GameRoom extends Room<{ state: GameState }> {
   private sportDefenseOrder: string[] = [];
   private sportDefenseIndex = -1;
   private lastPersistedEventAtMs = 0;
+  private stoppingBrokenGame = false;
+
+  /**
+   * Colyseus calls this instead of letting a throwing timer or lifecycle hook crash the process,
+   * which would end every game on the server. Join hooks still rethrow, so their refusals reach the client.
+   */
+  onUncaughtException(error: RoomException, methodName: RoomMethodName) {
+    const cause = error.cause ?? error;
+    // ServerErrors are deliberate refusals already sent to the client, such as an expired reconnection.
+    if (methodName === "onCreate" || methodName === "onAuth" || methodName === "onJoin" || cause instanceof ServerError) return;
+    this.reportRoomError(cause, methodName);
+    if (methodName === "setTimeout" || methodName === "setInterval") this.stopBrokenGame();
+  }
+
+  /** A failed phase step leaves the game in an unknown state, so it ends this room only. */
+  private stopBrokenGame() {
+    if (this.stoppingBrokenGame) return;
+    this.stoppingBrokenGame = true;
+    this.phaseStateMachine.clearTimer();
+    this.clearNightEarlyEnd();
+    this.broadcast("safe_error", {
+      type: "safe_error",
+      messageBg: "Играта спря заради грешка на сървъра. Създайте нова стая, за да продължите.",
+    } satisfies ServerEvent);
+    void this.disconnect();
+  }
+
+  // Error messages can name roles or players, so only the error type and stack frames leave the room.
+  private reportRoomError(error: unknown, methodName: RoomMethodName) {
+    const { name } = safeMonitoringErrorMetadata(error);
+    const reported = new Error(`Game room callback failed; method=${methodName}; error=${name}`);
+    reported.name = "GameRoomCallbackError";
+    const frames = error instanceof Error ? error.stack?.split("\n").filter((line) => line.trimStart().startsWith("at ")) : undefined;
+    if (frames?.length) reported.stack = [`${reported.name}: ${reported.message}`, ...frames].join("\n");
+    if (process.env.SENTRY_DSN) Sentry.captureException(reported);
+    console.error("[game-room]", reported);
+  }
 
   onCreate(options: CreateOptions) {
     const rawOptions: unknown = options;
@@ -698,7 +748,9 @@ export class GameRoom extends Room<{ state: GameState }> {
   }
 
   async onDispose() {
-    this.phaseStateMachine.dispose();
+    // A room whose onCreate refused the code is disposed before its phase machine exists.
+    this.phaseStateMachine?.dispose();
+    this.clearNightEarlyEnd();
     const persistenceDisposed = await this.persistenceCoordinator.dispose(
       this.persistenceCoordinator.hasPendingTerminalWork ? 110_000 : 25_000,
     );
@@ -1034,7 +1086,8 @@ export class GameRoom extends Room<{ state: GameState }> {
       rolePreset: this.config.rolePreset,
       revealRolesOnDeath: this.config.requestedRevealRolesOnDeath,
       tieBreaker: this.config.tieBreaker,
-      firstNightKill: this.config.firstNightKill,
+      // Without an explicit host choice, the first-night kill follows who actually sat down.
+      ...(this.config.requestedFirstNightKill === undefined ? {} : { firstNightKill: this.config.requestedFirstNightKill }),
       allowSkipVote: this.config.allowSkipVote,
       majorityMode: this.config.majorityMode,
       autoStart: this.config.autoStart,
@@ -1228,17 +1281,40 @@ export class GameRoom extends Room<{ state: GameState }> {
     } satisfies ServerEvent);
     this.sendNightActionCapabilities(publicPlayer.userId, client);
 
-    if (
-      this.config.timers.autoAdvanceWhenReady &&
-      areLivingNightActorsReady(
-        this.privatePlayers.values(),
-        this.state.phase,
-        (actorUserId, kind) => this.hasReadyNightAction(actorUserId, kind),
-        (actor) => this.isFactionKillAllowed(actor),
-      )
-    ) {
-      this.advancePhase();
+    if (this.config.timers.autoAdvanceWhenReady && this.livingNightActorsReady()) {
+      this.endNightWhenFloorPasses();
     }
+  }
+
+  /** Ends the night once every living actor is ready, but never before the floor. */
+  private endNightWhenFloorPasses() {
+    const nightMs = getPhaseDurationMs(this.config, this.currentPhase());
+    const waitMs = this.nightStartedAt + nightMs * GameRoom.nightEarlyEndFloorRatio - Date.now();
+    if (waitMs <= 0) {
+      this.advancePhase();
+      return;
+    }
+    if (this.nightEarlyEndTimer) return;
+    const { phase, round } = this.state;
+    this.nightEarlyEndTimer = this.clock.setTimeout(() => {
+      this.nightEarlyEndTimer = undefined;
+      // A changed victim can reopen a choice (the Witch decides again), so readiness is checked again here.
+      if (this.state.phase === phase && this.state.round === round && this.livingNightActorsReady()) this.advancePhase();
+    }, waitMs);
+  }
+
+  private livingNightActorsReady() {
+    return areLivingNightActorsReady(
+      this.privatePlayers.values(),
+      this.state.phase,
+      (actorUserId, kind) => this.hasReadyNightAction(actorUserId, kind),
+      (actor) => this.isFactionKillAllowed(actor),
+    );
+  }
+
+  private clearNightEarlyEnd() {
+    this.nightEarlyEndTimer?.clear();
+    this.nightEarlyEndTimer = undefined;
   }
 
   private queueNightAction(actorUserId: string, role: RoleCode, action: NightActionCommand) {
@@ -2044,6 +2120,7 @@ export class GameRoom extends Room<{ state: GameState }> {
   }
 
   private transitionTo(phase: GamePhase) {
+    this.clearNightEarlyEnd();
     const previousPhase = this.currentPhase();
     this.state.phase = phase;
     if (phase === "game_over") {
@@ -2091,6 +2168,7 @@ export class GameRoom extends Room<{ state: GameState }> {
 
     const duration = getPhaseDurationMs(this.config, phase);
     this.state.phaseEndsAt = duration > 0 ? Date.now() + duration : 0;
+    if (isNightPhase(phase)) this.nightStartedAt = Date.now();
     this.addPublicEvent("phase", `Фаза: ${phaseLabelBg(phase, this.config.mode)}.`);
     this.persistGameEvent("phase_change", {
       payload: {
@@ -2502,10 +2580,10 @@ export class GameRoom extends Room<{ state: GameState }> {
     return this.applyDeaths(deaths);
   }
 
-  private reportPreventedDeaths(events: Array<{ userId: string; reasonBg: string; public?: boolean; actorUserId?: string }>) {
+  private reportPreventedDeaths(events: NightResolution["preventedDeaths"]) {
     const uniqueMessages = new Set<string>();
     for (const event of events) {
-      if (event.public !== false) {
+      if (event.public !== false && (this.config.revealRolesOnDeath || !event.revealsActorRole)) {
         uniqueMessages.add(event.reasonBg);
       }
       this.persistGameEvent("night_death_prevented", {
@@ -2688,7 +2766,7 @@ export class GameRoom extends Room<{ state: GameState }> {
     this.transitionTo("resolution");
   }
 
-  private applyDeaths(deaths: Array<{ userId: string; causeBg: string; publicEventKind?: Extract<PublicEventKind, "death" | "hunter_shot"> }>) {
+  private applyDeaths(deaths: Array<ResolvedDeath & { publicEventKind?: Extract<PublicEventKind, "death" | "hunter_shot"> }>) {
     const applied: Array<{ userId: string; role?: RoleCode; causeBg: string; wasMayor?: boolean }> = [];
     const queue = [...deaths];
     const seen = new Set<string>();
@@ -2722,9 +2800,10 @@ export class GameRoom extends Room<{ state: GameState }> {
         ...(wasPublicMayor ? { wasMayor: true } : {}),
         ...(privatePlayer.role ? { role: privatePlayer.role } : {}),
       });
+      const publicCauseBg = this.config.revealRolesOnDeath ? death.causeBg : death.roleHiddenCauseBg ?? death.causeBg;
       this.addPublicEvent(
         death.publicEventKind ?? "death",
-        formatPublicDeathMessage(publicPlayer.displayName, death.causeBg),
+        formatPublicDeathMessage(publicPlayer.displayName, publicCauseBg),
       );
       this.persistGameEvent("death", {
         targetId: death.userId,

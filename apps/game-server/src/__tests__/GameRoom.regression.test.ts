@@ -3,7 +3,7 @@ import { boot, type ColyseusTestServer } from "@colyseus/testing";
 import type { Room as ClientRoom } from "@colyseus/sdk";
 import type { NightActionCapabilities, RoleCode } from "@werewolf/shared";
 import appConfig from "../app.config.js";
-import type { GameRoom } from "../rooms/GameRoom.js";
+import { GameRoom } from "../rooms/GameRoom.js";
 import type { GameState } from "../rooms/schemas/GameState.js";
 
 interface JoinedClient {
@@ -20,8 +20,11 @@ describe("GameRoom gameplay regressions", () => {
   let colyseus: ColyseusTestServer;
   let previousAllowDevAuth: string | undefined;
   let previousNodeEnv: string | undefined;
+  const nightFloorRatio = GameRoom.nightEarlyEndFloorRatio;
 
   beforeAll(async () => {
+    // These cases check what a night resolves to, not how long it lasts.
+    GameRoom.nightEarlyEndFloorRatio = 0;
     previousAllowDevAuth = process.env.ALLOW_DEV_AUTH;
     previousNodeEnv = process.env.NODE_ENV;
     process.env.ALLOW_DEV_AUTH = "true";
@@ -34,6 +37,7 @@ describe("GameRoom gameplay regressions", () => {
   });
 
   afterAll(async () => {
+    GameRoom.nightEarlyEndFloorRatio = nightFloorRatio;
     await colyseus?.shutdown();
     restoreEnvValue("ALLOW_DEV_AUTH", previousAllowDevAuth);
     restoreEnvValue("NODE_ENV", previousNodeEnv);

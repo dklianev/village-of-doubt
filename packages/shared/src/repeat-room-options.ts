@@ -31,7 +31,7 @@ export function createRoomOptionsFromConfig(config: GameConfig): CreateRoomOptio
     loversEnabled: config.loversEnabled,
     revealRolesOnDeath: config.requestedRevealRolesOnDeath ?? config.revealRolesOnDeath,
     tieBreaker: config.tieBreaker,
-    firstNightKill: config.firstNightKill,
+    ...(config.requestedFirstNightKill === undefined ? {} : { firstNightKill: config.requestedFirstNightKill }),
     allowSkipVote: config.allowSkipVote,
     majorityMode: config.majorityMode,
     autoStart: config.autoStart,

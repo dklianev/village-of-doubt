@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveNight, type PrivatePlayerForNight, type SubmittedNightAction } from "../night-resolver.js";
+import { HIDDEN_NIGHT_DEATH_CAUSE_BG, resolveNight, type PrivatePlayerForNight, type SubmittedNightAction } from "../night-resolver.js";
 
 const players: PrivatePlayerForNight[] = [
   { userId: "civilian", role: "civilian", alive: true },
@@ -367,9 +367,13 @@ describe("resolveNight", () => {
       action("lawyer", { kind: "faction_kill", targetUserId: "commissioner" }),
     ]);
 
-    expect(result.deaths).toEqual([{ userId: "bodyguard", causeBg: "Загина, докато пазеше друг играч." }]);
+    expect(result.deaths).toEqual([{
+      userId: "bodyguard",
+      causeBg: "Загина, докато пазеше друг играч.",
+      roleHiddenCauseBg: HIDDEN_NIGHT_DEATH_CAUSE_BG,
+    }]);
     expect(result.preventedDeaths).toEqual([
-      { userId: "commissioner", reasonBg: "Бодигардът пое нощната атака.", actorUserId: "bodyguard" },
+      { userId: "commissioner", reasonBg: "Бодигардът пое нощната атака.", actorUserId: "bodyguard", revealsActorRole: true },
     ]);
   });
 
