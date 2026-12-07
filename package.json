@@ -58,15 +58,15 @@
     "db:migrate": "pnpm --filter @werewolf/database db:migrate"
   },
   "devDependencies": {
-    "@axe-core/playwright": "4.14.0",
+    "@axe-core/playwright": "4.14.1",
     "@colyseus/loadtest": "^0.18.4",
     "@lhci/cli": "0.15.1",
-    "@next/playwright": "16.4.3",
+    "@next/playwright": "16.5.0",
     "@types/node": "^24.13.3",
-    "playwright": "^1.64.1",
+    "playwright": "^1.65.2",
     "sharp": "0.35.5",
     "tsx": "4.23.15",
-    "turbo": "^2.11.10",
+    "turbo": "^2.11.13",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12"
   }
